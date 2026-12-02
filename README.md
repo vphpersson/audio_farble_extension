@@ -1,36 +1,35 @@
 # Audio Farble
 
-A minimal Firefox (MV3) extension that resists **AudioContext fingerprinting** by applying a rotating, per-site, imperceptible perturbation to Web Audio readback.
+A minimal Firefox (MV3) extension that resists **AudioContext fingerprinting** by adding imperceptible noise, per sample and new on every page load, to what Web Audio renders.
 
-It covers the one high-signal surface Firefox's built-in fingerprinting protection (`privacy.fingerprintingProtection`) does **not** touch: the AudioContext hash. It deliberately leaves canvas / WebGL / screen / navigator / timezone to the engine, so it never collides with FPP.
+It covers the one high-signal surface Firefox's built-in fingerprinting protection (`privacy.fingerprintingProtection`) does **not** touch: the AudioContext hash. It leaves canvas / WebGL / screen / navigator / timezone to the engine, so it never collides with FPP.
 
 ## What it does
 
-A `world: MAIN` content script runs at `document_start` (before any page script) and hooks the audio-read APIs via `Proxy`, scaling their output by one factor within ±0.15%:
+A content script runs at `document_start`, before any page script, and replaces three functions in the page:
 
-- `AudioBuffer.prototype.getChannelData` (the dominant vector: `OfflineAudioContext` render → read)
-- `AudioBuffer.prototype.copyFromChannel`
-- `AnalyserNode.prototype.getFloatFrequencyData` / `getFloatTimeDomainData`
+- `OfflineAudioContext.prototype.startRendering` (the dominant vector: render a graph offline, read the samples). The rendered buffer is changed **once, in place**, before the page's own handlers see it. Every way of reading it afterwards (`getChannelData`, `copyFromChannel`, the `complete` event, again later) agrees, because the browser's own functions do the reading.
+- `AnalyserNode.prototype.getFloatFrequencyData` / `getFloatTimeDomainData`. Only the entries the analyser fills are changed.
 
-The factor is `f(private build salt, registrable domain, performance.timeOrigin)`:
+Each sample is scaled by **its own factor within ±0.1%**, drawn from the sample's exact value and a key `f(private build salt, site, performance.timeOrigin of the top document)`:
 
 | property | consequence |
 |---|---|
-| stable within a page load | re-reads match → not detectable by reading twice |
-| different per site | the audio hash can't link you across sites |
-| **rotates every page load** | a site can't recognise a cookieless returning visitor by audio |
-| ±0.15% multiplicative | imperceptible; playback-safe |
-| build salt is private | the page knows `timeOrigin` but not the salt, so it cannot recompute or divide out the factor |
+| a factor per sample, not one per load | no single factor to measure on a known signal and divide out; ratios and other scale-invariant statistics change too |
+| the factor follows the sample's value | equal values stay equal, `x` and `-x` stay opposite, silence stays silent; rendering the same graph twice in one load gives the same result |
+| buffers the page fills itself are never touched | writing known values and reading them back finds nothing |
+| new key on every page load | a site can't recognise a cookieless returning visitor by audio |
+| different key per site | the audio hash can't link you across sites |
+| same key in same-origin frames | a page and its iframes render alike |
+| build salt is private | the page knows `timeOrigin` but not the salt, so it cannot compute the noise |
 
-`Proxy` hooks forward `name`/`length`/`toString` to the native function, so `fn.toString()` still reads `[native code]` (verified in SpiderMonkey).
+The page sees genuine-looking natives. The replacements are exported from the content script's isolated world with `exportFunction`. Their source text (`function startRendering() { [native code] }`), name, length, property descriptor and own properties are those of the originals. Errors from a bad call are the page's own, with the native stack, and Firefox keeps the content script's frames off every stack the page can read. Nothing is added to the page's globals.
 
-## Rotation granularity — read this
+## Rotation granularity
 
-This rotates **per page load** (every navigation/reload gets a new factor), which is *stronger* anti-linking than per-session. The one tradeoff: because the audio value changes on every page view, a site that fingerprints audio as a cross-page *consistency* check could notice it changing (a weak "this user randomizes" signal). If you would rather it be **stable within a browser session** and rotate only across sessions, that is a different (heavier) build — see "Why not per-session" below.
+This rotates **per page load** (every navigation/reload gets a new key), which is *stronger* anti-linking than per-session. The tradeoff: because the audio value changes on every page view, a site that fingerprints audio as a cross-page *consistency* check could notice it changing (a weak "this user randomizes" signal).
 
-### Why not per-session
-
-Per-session rotation needs a per-session salt that stays stable across a session's page loads. Delivering that salt to a `document_start`-synchronous, page-realm hook — privately, before the page's own scripts run — is the hard part in Firefox WebExtensions. Every mechanism tried hit a wall: `exportFunction` fights Xray wrappers; inline `<script>` injection and `scripting.executeScript` from `webNavigation` both lose the timing race against early audio fingerprinting; and Firefox gates the `userScripts` MAIN-world API. Per-*load* rotation sidesteps all of that because `performance.timeOrigin` is available synchronously in the page realm — no async salt, no delivery. It's the clean, working form of rotation; per-session would require the `userScripts`/`scripting` + `webNavigation` route and a larger permission footprint.
+Per-*session* rotation would need a per-session salt delivered to a `document_start` hook synchronously, before the page's scripts run, and Firefox offers no way to do that (asynchronous storage loses the race against early fingerprinting scripts). `performance.timeOrigin` is available synchronously, which is why rotation is per load.
 
 ## Permissions
 
@@ -40,10 +39,11 @@ Per-session rotation needs a per-session salt that stays stable across a session
 
 ```sh
 make          # generates salt.txt (once), writes dist/audio_farble.xpi
+make test     # end to end in headless Firefox; FIREFOX=... chooses the binary
 make clean
 ```
 
-`salt.txt` is gitignored and reused across rebuilds, so per-site factors stay unique to your build.
+`salt.txt` is gitignored and reused across rebuilds, so the noise stays unique to your build. The test builds its own copy with a test salt.
 
 ## Install
 
@@ -52,11 +52,25 @@ make clean
 
 ## Verify
 
-With the extension loaded, open your probe (`~/code/js/web_fingerprinting`, `fptest-full.html`):
-- audio hash **differs** from its no-extension value (native `35.749972…` on this machine);
-- **reload** the same origin → the hash **changes** (per-load rotation);
-- compare `http://localhost` vs `http://127.0.0.1` → **different** hash (per-site).
+`make test` measures natively, installs the extension and measures again. It checks:
+- the value differs from native, stays the same within a load, and changes on a reload and on another site;
+- reads agree;
+- page-filled buffers stay intact;
+- dividing by a known signal's factor does not recover native;
+- the replaced functions are indistinguishable from the originals.
+
+By hand: the audio value on [tools.altshift.se/fingerprint](https://tools.altshift.se/fingerprint) differs from its no-extension value (native `35.749972…` on Firefox 160, Linux x86-64) and changes on every reload. Its extension section shows `AudioBuffer.getChannelData` as clean.
 
 ## Limits
 
-Any JS-level hook can, with effort, be detected by a determined tamper check. This raises the cost of audio fingerprinting; it does not make the browser provably native. Engine-level protection (RFP/FPP) is stealthier — this only fills FPP's audio gap.
+Noise from an extension raises the cost of audio fingerprinting. It does not make the browser provably native:
+
+- **Detectable as noise.** Natively, rendering a constant (a `ConstantSourceNode` at 0.5) returns exactly 0.5, and so does playing a buffer back through a render. Here both come back noised. Firefox does not noise audio, so a site that looks can tell this browser apart from other Firefoxes.
+- **Constructible.** Firefox makes every exported function a constructor. `new startRendering()` still throws a `TypeError` with the native stack, but its message names the function rather than the caller's expression. `class extends startRendering {}` and `Reflect.construct(Object, [], startRendering)` behave as for a constructor.
+- **Reproducible by a targeted script.** The noise is a fixed function of each value within one load. A script that knows this extension can render candidate sample values through a buffer, and compare them with the fingerprint render to pick out the native one.
+- **Unhooked paths.**
+  - An `AudioWorklet` processor sees the samples before the rendered buffer exists, and content scripts do not run in worklets.
+  - So do `ScriptProcessorNode` input buffers in a realtime context, and the byte variants of the analyser (`getByte…Data`), which round the noise away.
+- **Long renders** cost about 20 ns per sample, so 110 ms for a minute of stereo, and carry modulation noise about 65 dB below the signal.
+
+Engine-level protection (RFP/FPP) is stealthier; this only fills FPP's audio gap.
