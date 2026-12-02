@@ -1,4 +1,4 @@
-import {spawn} from "node:child_process";
+import {spawn, type ChildProcess} from "node:child_process";
 import {mkdtemp, readFile, rm, writeFile, copyFile} from "node:fs/promises";
 import {createServer} from "node:http";
 import type {AddressInfo} from "node:net";
@@ -14,8 +14,8 @@ const PAGE = `<!doctype html><meta charset="utf-8"><title>audio farble e2e</titl
 const sum = (data, from, to = data.length) => { let s = 0; for (let i = from; i < to; i++) s += Math.abs(data[i]); return s; };
 
 // FingerprintJS's graph: a triangle wave through a compressor, 5000 samples.
-function graph(win = window) {
-    const context = new win.OfflineAudioContext(1, 5000, 44100);
+function graph(win = window, channels = 1) {
+    const context = new win.OfflineAudioContext(channels, 5000, 44100);
     const oscillator = context.createOscillator();
     oscillator.type = "triangle";
     oscillator.frequency.value = 10000;
@@ -55,12 +55,152 @@ async function analyser() {
     node.getFloatFrequencyData(frequency);
     node.getFloatFrequencyData(again);
     node.getFloatTimeDomainData(time);
+    // A view at an offset into a larger buffer, shorter than the bin count, as a WebAssembly visualiser passes one.
+    const heap = new Float32Array(bins * 4).fill(7), offset = 16, view = new Float32Array(heap.buffer, offset * 4, bins / 2);
+    node.getFloatTimeDomainData(view);
+    // The same into a 128 MiB heap: natively a fraction of a millisecond, whatever the heap's size.
+    const large = new Float32Array(new ArrayBuffer(128 * 1024 * 1024), 4096, bins), started = performance.now();
+    node.getFloatTimeDomainData(large);
+    const largeMilliseconds = performance.now() - started;
+    const transferred = new ArrayBuffer(64), detached = new Float32Array(transferred);
+    transferred.transfer();
     return {
         frequency: Array.from(frequency.subarray(0, 32)),
         time: Array.from(time.subarray(0, 32)),
         stable: frequency.subarray(0, bins).every((value, i) => Object.is(value, again[i])),
-        tails: [...frequency.subarray(bins), ...time.subarray(size)],
+        tails: [...frequency.subarray(bins), ...time.subarray(size), ...heap.subarray(0, offset), ...heap.subarray(offset + bins / 2)],
+        view: Array.from(view.subarray(0, 32)),
+        detached: await failure(() => node.getFloatFrequencyData(detached)),
+        largeMilliseconds,
     };
+}
+
+async function stereo() {
+    const buffer = await graph(window, 2).startRendering(), right = new Float32Array(5000);
+    buffer.copyFromChannel(right, 1);
+    return [sum(buffer.getChannelData(0), 4500), sum(right, 4500)];
+}
+
+// Page code a hook must never run: getters on what a promise's then and a waiver would read, decoys there, and a species that is no constructor.
+async function tamper() {
+    const P = Promise, constructor = Object.getOwnPropertyDescriptor(P.prototype, "constructor"), species = Object.getOwnPropertyDescriptor(P, Symbol.species);
+    const reads = {constructor: 0, species: 0, wrappedJSObject: 0};
+    Object.defineProperty(P.prototype, "constructor", {get() { reads.constructor++; return P; }, configurable: true});
+    Object.defineProperty(P, Symbol.species, {get() { reads.species++; return P; }, configurable: true});
+    Object.defineProperty(Object.prototype, "wrappedJSObject", {get() { reads.wrappedJSObject++; return undefined; }, configurable: true});
+    const context = graph(), node = context.createAnalyser();
+    const rendering = context.startRendering();
+    node.getFloatFrequencyData(new Float32Array(node.frequencyBinCount));
+    node.getFloatTimeDomainData(new Float32Array(node.fftSize));
+    await rendering;
+    Object.defineProperty(P.prototype, "constructor", constructor);
+    Object.defineProperty(P, Symbol.species, species);
+    delete Object.prototype.wrappedJSObject;
+
+    Object.defineProperty(P.prototype, "wrappedJSObject", {get() { return new P(() => {}); }, configurable: true});
+    Object.defineProperty(Float32Array.prototype, "wrappedJSObject", {get() { return new Float32Array(4096); }, configurable: true});
+    const decoyed = sum((await graph().startRendering()).getChannelData(0), 4500), decoyedAnalyser = (await analyser()).time;
+    delete P.prototype.wrappedJSObject;
+    delete Float32Array.prototype.wrappedJSObject;
+
+    Object.defineProperty(P, Symbol.species, {value: 1, configurable: true});
+    let thrown = "none";
+    const viaEvent = await new Promise((done) => {
+        const context = graph();
+        context.oncomplete = (event) => done(sum(event.renderedBuffer.getChannelData(0), 4500));
+        try {
+            context.startRendering();
+        } catch (error) {
+            thrown = error.name;
+        }
+    });
+    Object.defineProperty(P, Symbol.species, species);
+    return {reads, decoyed, decoyedAnalyser, thrown, viaEvent};
+}
+
+// A cross-origin window as this or as an argument, which the natives refuse in their own ways.
+async function crossOrigin() {
+    const frame = document.createElement("iframe");
+    frame.sandbox = "allow-scripts";
+    frame.srcdoc = "<p>sandboxed";
+    const loaded = new Promise((done) => frame.onload = done);
+    document.body.append(frame);
+    await loaded;
+    const other = frame.contentWindow, node = new OfflineAudioContext(1, 128, 44100).createAnalyser();
+    const outcomes = [
+        await failure(() => OfflineAudioContext.prototype.startRendering.call(other)),
+        await failure(() => AnalyserNode.prototype.getFloatFrequencyData.call(other)),
+        await failure(() => node.getFloatTimeDomainData(other)),
+    ];
+    frame.remove();
+    return outcomes;
+}
+
+// Another window's startRendering on this window's context: natively it renders, even with that window removed at once, which here would kill the script meant to noise it.
+async function foreign() {
+    const frame = document.createElement("iframe");
+    document.body.append(frame);
+    const start = frame.contentWindow.OfflineAudioContext.prototype.startRendering, context = graph();
+    let viaEvent = null;
+    context.oncomplete = (event) => viaEvent = sum(event.renderedBuffer.getChannelData(0), 4500);
+    const outcome = start.call(context).then((buffer) => sum(buffer.getChannelData(0), 4500), (error) => error.name);
+    frame.remove();
+    const result = await Promise.race([outcome, new Promise((done) => setTimeout(() => done("never settled"), 5000))]);
+    await new Promise((done) => setTimeout(done, 300));
+
+    // A second start of a context through another window's function still leaves the page an unhandled rejection.
+    const second = document.createElement("iframe");
+    document.body.append(second);
+    let unhandled = 0;
+    const record = (event) => { unhandled++; event.preventDefault(); };
+    window.addEventListener("unhandledrejection", record);
+    second.contentWindow.addEventListener("unhandledrejection", record);
+    const started = graph();
+    started.startRendering();
+    second.contentWindow.OfflineAudioContext.prototype.startRendering.call(started);
+    await new Promise((done) => setTimeout(done, 300));
+    window.removeEventListener("unhandledrejection", record);
+    second.remove();
+    return {result, viaEvent, unhandled};
+}
+
+// A frame that renders the graph itself and posts the value to its parent.
+const reporter = () => "<script>const sum = " + sum + ";" + graph + ";graph().startRendering().then((buffer) => parent.postMessage({frame: sum(buffer.getChannelData(0), 4500)}, '*'));<\\/script>";
+const reported = (frame) => new Promise((done) => addEventListener("message", (event) => { if (event.source === frame.contentWindow) done(event.data); }));
+
+async function frames() {
+    const values = {};
+    for (const [name, src] of [["blob", URL.createObjectURL(new Blob([reporter()], {type: "text/html"}))], ["data", "data:text/html," + encodeURIComponent(reporter())]]) {
+        const frame = document.createElement("iframe");
+        frame.src = src;
+        const value = reported(frame);
+        document.body.append(frame);
+        values[name] = (await value).frame;
+        frame.remove();
+    }
+    const frame = document.createElement("iframe");
+    frame.src = location.protocol + "//" + (location.hostname === "127.0.0.1" ? "localhost" : "127.0.0.1") + ":" + location.port + "/nested";
+    const value = reported(frame);
+    document.body.append(frame);
+    values.nested = await value;
+    frame.remove();
+    return values;
+}
+
+// Served from the other host under a page: itself, an about:blank child and a srcdoc child, all of one origin under a cross-origin top.
+if (location.pathname === "/nested") {
+    (async () => {
+        const blank = document.createElement("iframe"), srcdoc = document.createElement("iframe");
+        document.body.append(blank);
+        srcdoc.srcdoc = reporter();
+        const fromSrcdoc = reported(srcdoc);
+        document.body.append(srcdoc);
+        parent.postMessage({
+            nested: sum((await graph().startRendering()).getChannelData(0), 4500),
+            blankChild: sum((await graph(blank.contentWindow).startRendering()).getChannelData(0), 4500),
+            srcdocChild: (await fromSrcdoc).frame,
+        }, "*");
+    })();
 }
 
 window.measure = async () => {
@@ -124,6 +264,11 @@ window.measure = async () => {
         ].map(([proto, name]) => describe(proto, name))),
         renderedTwice: await failure(() => rendered.startRendering()),
         unhandled: await unhandled(),
+        stereo: await stereo(),
+        tamper: await tamper(),
+        crossOrigin: await crossOrigin(),
+        frames: await frames(),
+        foreign: await foreign(),
     };
 };
 
@@ -166,7 +311,11 @@ async function failure(run) {
         await run();
         return "no error";
     } catch (error) {
-        return [Object.prototype.toString.call(error), error instanceof Error, error.name, error.message, error.stack];
+        try {
+            return [Object.prototype.toString.call(error), error instanceof Error, error.name, error.message, error.stack];
+        } catch (unreadable) {
+            return ["unreadable error", String(unreadable)];
+        }
     }
 }
 </script>`;
@@ -183,12 +332,17 @@ interface Measurement {
     viaEvent: number;
     half: number;
     silence: boolean;
-    analyser: {frequency: number[]; time: number[]; stable: boolean; tails: number[]};
+    analyser: {frequency: number[]; time: number[]; stable: boolean; tails: number[]; view: number[]; detached: unknown; largeMilliseconds: number};
     trapStack: string;
     inFrame: number;
     hooks: Hook[];
     renderedTwice: unknown;
     unhandled: string[];
+    stereo: [number, number];
+    tamper: {reads: Record<string, number>; decoyed: number; decoyedAnalyser: number[]; thrown: string; viaEvent: number};
+    crossOrigin: unknown[];
+    frames: {blob: number; data: number; nested: {nested: number; blankChild: number; srcdocChild: number}};
+    foreign: {result: number | string; viaEvent: number | null; unhandled: number};
 }
 
 interface Hook {
@@ -197,7 +351,7 @@ interface Hook {
 }
 
 const server = createServer((request, response) => {
-    if (request.url !== "/") {
+    if (request.url !== "/" && request.url !== "/nested") {
         response.writeHead(404).end();
         return;
     }
@@ -207,68 +361,6 @@ const server = createServer((request, response) => {
 await new Promise<void>((done) => server.listen(0, done));
 const port = (server.address() as AddressInfo).port;
 
-// The extension as `make` builds it, with a test salt rather than the private one.
-const extension = await mkdtemp(join(tmpdir(), "audio-farble-e2e-extension-"));
-await copyFile(join(ROOT, "manifest.json"), join(extension, "manifest.json"));
-await writeFile(join(extension, "inject.js"), (await readFile(join(ROOT, "inject.js"), "utf8")).replace("__SALT__", "e2e-test-salt"));
-
-const profile = await mkdtemp(join(tmpdir(), "audio-farble-e2e-profile-"));
-await writeFile(join(profile, "user.js"), [
-    `user_pref("network.proxy.type", 0);`,
-    `user_pref("browser.shell.checkDefaultBrowser", false);`,
-    `user_pref("datareporting.policy.dataSubmissionEnabled", false);`,
-    `user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);`,
-].join("\n"));
-
-const firefox = spawn(FIREFOX, ["--headless", "--no-remote", "--profile", profile, "--remote-debugging-port", "0"], {stdio: ["ignore", "ignore", "pipe"]});
-
-async function cleanup(): Promise<void> {
-    firefox.kill();
-    server.close();
-    await new Promise((done) => setTimeout(done, 500));
-    await rm(profile, {recursive: true, force: true});
-    await rm(extension, {recursive: true, force: true});
-}
-
-const endpoint = await new Promise<string>((resolveEndpoint, reject) => {
-    let output = "";
-    const timer = setTimeout(() => reject(new Error(`Firefox did not start BiDi:\n${output}`)), 30_000);
-    firefox.stderr.on("data", (chunk: Buffer) => {
-        output += chunk.toString();
-        const match = /WebDriver BiDi listening on (ws:\/\/\S+)/.exec(output);
-        if (match !== null) {
-            clearTimeout(timer);
-            resolveEndpoint(match[1]!);
-        }
-    });
-});
-
-const socket = new WebSocket(`${endpoint}/session`);
-await new Promise((done, reject) => {
-    socket.addEventListener("open", done, {once: true});
-    socket.addEventListener("error", reject, {once: true});
-});
-
-let nextId = 1;
-const pending = new Map<number, {resolve: (value: any) => void; reject: (error: Error) => void}>();
-socket.addEventListener("message", (event) => {
-    const message = JSON.parse(String(event.data));
-    const waiter = message.id === undefined ? undefined : pending.get(message.id);
-    if (waiter === undefined)
-        return;
-    pending.delete(message.id);
-    if (message.type === "error")
-        waiter.reject(new Error(`${message.error}: ${message.message}`));
-    else
-        waiter.resolve(message.result);
-});
-
-function send(method: string, params: object): Promise<any> {
-    const id = nextId++;
-    socket.send(JSON.stringify({id, method, params}));
-    return new Promise((resolveResult, reject) => pending.set(id, {resolve: resolveResult, reject}));
-}
-
 const failures: string[] = [];
 function check(condition: boolean, message: string): void {
     console.log(`${condition ? "ok  " : "FAIL"} ${message}`);
@@ -276,9 +368,104 @@ function check(condition: boolean, message: string): void {
         failures.push(message);
 }
 
+// Whatever waits on Firefox fails, rather than hangs, once Firefox or its socket is gone.
+const pending = new Map<number, {resolve: (value: any) => void; reject: (error: Error) => void}>();
+let gone: Error | null = null;
+function fail(error: Error): void {
+    gone ??= error;
+    for (const waiter of pending.values())
+        waiter.reject(error);
+    pending.clear();
+}
+
+let firefox: ChildProcess | null = null, socket: WebSocket | null = null, extension = "", profile = "";
+
+async function cleanup(): Promise<void> {
+    socket?.close();
+    if (firefox !== null && firefox.exitCode === null && firefox.signalCode === null) {
+        const exited = new Promise((done) => firefox!.once("exit", done));
+        firefox.kill();
+        const timer = setTimeout(() => firefox!.kill("SIGKILL"), 5_000);
+        await exited;
+        clearTimeout(timer);
+    }
+    server.close();
+    for (const directory of [profile, extension])
+        if (directory !== "")
+            await rm(directory, {recursive: true, force: true});
+}
+
+let nextId = 1;
+function send(method: string, params: object): Promise<any> {
+    if (gone !== null || socket === null)
+        return Promise.reject(gone ?? new Error("no BiDi session"));
+    const id = nextId++;
+    socket.send(JSON.stringify({id, method, params}));
+    return new Promise((resolveResult, reject) => pending.set(id, {resolve: resolveResult, reject}));
+}
+
+async function start(): Promise<void> {
+    // The extension as `make` builds it, with a test salt rather than the private one.
+    extension = await mkdtemp(join(tmpdir(), "audio-farble-e2e-extension-"));
+    await copyFile(join(ROOT, "manifest.json"), join(extension, "manifest.json"));
+    await copyFile(join(ROOT, "siphash.js"), join(extension, "siphash.js"));
+    await writeFile(join(extension, "inject.js"), (await readFile(join(ROOT, "inject.js"), "utf8")).replace("__SALT__", "0123456789abcdef0123456789abcdef"));
+
+    profile = await mkdtemp(join(tmpdir(), "audio-farble-e2e-profile-"));
+    await writeFile(join(profile, "user.js"), [
+        `user_pref("network.proxy.type", 0);`,
+        `user_pref("browser.shell.checkDefaultBrowser", false);`,
+        `user_pref("datareporting.policy.dataSubmissionEnabled", false);`,
+        `user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);`,
+    ].join("\n"));
+
+    const process = spawn(FIREFOX, ["--headless", "--no-remote", "--profile", profile, "--remote-debugging-port", "0"], {stdio: ["ignore", "ignore", "pipe"]});
+    firefox = process;
+    const endpoint = await new Promise<string>((resolveEndpoint, reject) => {
+        let output = "";
+        const timer = setTimeout(() => reject(new Error(`Firefox did not start BiDi:\n${output}`)), 30_000);
+        process.once("error", (error) => { clearTimeout(timer); reject(error); });
+        process.once("exit", (code, signal) => {
+            clearTimeout(timer);
+            const error = new Error(`Firefox exited (${code ?? signal}):\n${output}`);
+            reject(error);
+            fail(error);
+        });
+        process.stderr!.on("data", (chunk: Buffer) => {
+            output += chunk.toString();
+            const match = /WebDriver BiDi listening on (ws:\/\/\S+)/.exec(output);
+            if (match !== null) {
+                clearTimeout(timer);
+                resolveEndpoint(match[1]!);
+            }
+        });
+    });
+
+    const opened = new WebSocket(`${endpoint}/session`);
+    socket = opened;
+    await new Promise((done, reject) => {
+        opened.addEventListener("open", done, {once: true});
+        opened.addEventListener("error", () => reject(new Error("BiDi socket failed")), {once: true});
+    });
+    opened.addEventListener("close", () => fail(new Error("BiDi socket closed")));
+    opened.addEventListener("message", (event) => {
+        const message = JSON.parse(String(event.data));
+        const waiter = message.id === undefined ? undefined : pending.get(message.id);
+        if (waiter === undefined)
+            return;
+        pending.delete(message.id);
+        if (message.type === "error")
+            waiter.reject(new Error(`${message.error}: ${message.message}`));
+        else
+            waiter.resolve(message.result);
+    });
+}
+
 async function measure(context: string, url: string): Promise<Measurement> {
     await send("browsingContext.navigate", {context, url, wait: "complete"});
-    const result = await send("script.evaluate", {expression: "measure().then(JSON.stringify)", target: {context}, awaitPromise: true});
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => timer = setTimeout(() => reject(new Error(`measure() did not finish on ${url}`)), 120_000));
+    const result = await Promise.race([send("script.evaluate", {expression: "measure().then(JSON.stringify)", target: {context}, awaitPromise: true}), timeout]).finally(() => clearTimeout(timer));
     if (result.type !== "success")
         throw new Error(`measure() failed on ${url}: ${JSON.stringify(result.exceptionDetails)}`);
     return JSON.parse(result.result.value) as Measurement;
@@ -287,6 +474,7 @@ async function measure(context: string, url: string): Promise<Measurement> {
 const relative = (a: number, b: number): number => Math.abs(a - b) / Math.abs(b);
 
 try {
+    await start();
     await send("session.new", {capabilities: {}});
     const {contexts} = await send("browsingContext.getTree", {});
     const context: string = contexts[0].context;
@@ -311,7 +499,8 @@ try {
     check(load.fingerprint === load.fingerprintAgain, "rendering the same graph twice in one load gives the same result");
     check(load.viaEvent === load.fingerprint, "a page reading the complete event sees the same noised buffer as one awaiting the promise");
     check(reload.fingerprint !== load.fingerprint, `a reload gives a new value: ${reload.fingerprint}`);
-    check(otherSite.fingerprint !== load.fingerprint && otherSite.fingerprint !== reload.fingerprint, `another site gives another value: ${otherSite.fingerprint}`);
+    // Every document has its own timeOrigin, so this cannot single out the site's part of the key.
+    check(otherSite.fingerprint !== load.fingerprint && otherSite.fingerprint !== reload.fingerprint, `a page on another site, loaded later, gives another value: ${otherSite.fingerprint}`);
 
     check(load.copyAgrees, "copyFromChannel, then getChannelData, read the same samples");
     check(load.viewAgrees, "getChannelData, then copyFromChannel, read the same samples");
@@ -332,7 +521,11 @@ try {
 
     check(load.analyser.frequency.some((value, i) => value !== native.analyser.frequency[i]) && load.analyser.time.some((value, i) => value !== native.analyser.time[i]), "analyser frequency and time-domain data differ from native");
     check(load.analyser.stable === native.analyser.stable, `analyser frequency data is as stable across two reads as native (${native.analyser.stable})`);
-    check(load.analyser.tails.every((value) => value === 7), "analyser leaves the array past what it fills untouched");
+    check(load.analyser.tails.every((value) => value === 7), "analyser leaves the array past what it fills, and a view's buffer outside the view, untouched");
+    check(load.analyser.view.some((value, i) => value !== native.analyser.view[i]), "analyser noises a view at an offset, shorter than the bin count");
+    check(load.analyser.largeMilliseconds < 30, `analyser cost does not grow with the size of a view's buffer: ${load.analyser.largeMilliseconds} ms (native ${native.analyser.largeMilliseconds} ms)`);
+    check(JSON.stringify(load.analyser.detached) === JSON.stringify(native.analyser.detached), `analyser treats a detached array as natively: ${JSON.stringify(load.analyser.detached)}`);
+    check(load.stereo[0] === load.stereo[1] && load.stereo[0] !== native.stereo[0] && native.stereo[0] === native.stereo[1], `a stereo render is noised in both channels alike: ${JSON.stringify(load.stereo)}`);
 
     check(!load.trapStack.includes("<anonymous code>") && !load.trapStack.includes("-extension://"), "getChannelData is the browser's own: no extension frame on an argument's stack");
     // A native's "is not a constructor" message names the caller's expression, which a replacement cannot know; everything else must match.
@@ -345,12 +538,22 @@ try {
     }
     check(JSON.stringify(load.renderedTwice) === JSON.stringify(native.renderedTwice), `rendering a context twice fails as natively: ${JSON.stringify(load.renderedTwice)}`);
     check(JSON.stringify(load.unhandled) === JSON.stringify(native.unhandled), `the page gets the unhandled rejections it does natively: ${JSON.stringify(load.unhandled)} (native ${JSON.stringify(native.unhandled)})`);
+    check(JSON.stringify(load.tamper.reads) === JSON.stringify(native.tamper.reads), `the hooks read no page getter: ${JSON.stringify(load.tamper.reads)} (native ${JSON.stringify(native.tamper.reads)})`);
+    check(load.tamper.decoyed === load.fingerprint, `a decoy wrappedJSObject on Promise.prototype changes nothing: ${load.tamper.decoyed}`);
+    check(JSON.stringify(load.tamper.decoyedAnalyser) === JSON.stringify(load.analyser.time), "a decoy wrappedJSObject on Float32Array.prototype changes nothing");
+    check(load.tamper.thrown === native.tamper.thrown && load.tamper.viaEvent === load.fingerprint, `a species that is no constructor neither makes startRendering throw nor stops the noise (thrown ${load.tamper.thrown}, ${load.tamper.viaEvent})`);
+    check(JSON.stringify(load.crossOrigin) === JSON.stringify(native.crossOrigin), `a cross-origin this or argument fails as natively: ${JSON.stringify(load.crossOrigin).slice(0, 300)}`);
+    check(load.frames.blob === load.fingerprint, `a blob: frame renders what its page does (${load.frames.blob})`);
+    check(load.frames.data !== native.frames.data, `a data: frame is noised too (${load.frames.data})`);
+    const nested = load.frames.nested;
+    check(nested.nested === nested.blankChild && nested.nested === nested.srcdocChild && nested.nested !== native.frames.nested.nested, `under a cross-origin top, same-origin frames render alike: ${JSON.stringify(nested)}`);
+    check(native.foreign.result === native.fingerprint && load.foreign.result !== native.fingerprint && load.foreign.viaEvent !== native.fingerprint, `another window's startRendering, that window removed mid-render, yields no native samples: ${JSON.stringify(load.foreign)}`);
+    check(load.foreign.unhandled === native.foreign.unhandled, `a second start through another window's function leaves the page its unhandled rejection (${load.foreign.unhandled}, native ${native.foreign.unhandled})`);
     check(load.inFrame === load.fingerprint, `a fresh same-origin iframe renders what its page does (${load.inFrame}, native ${native.inFrame})`);
 } catch (error) {
     failures.push(String(error));
     console.log(`FAIL ${String(error)}`);
 } finally {
-    socket.close();
     await cleanup();
 }
 

@@ -5,6 +5,6 @@
   "description": "Adds per-sample, per-site, per-load noise to what an OfflineAudioContext renders and an AnalyserNode reports, to resist AudioContext fingerprinting. No permissions, no background, no network, no telemetry.",
   "browser_specific_settings": { "gecko": { "id": "audio-farble@vphpersson", "strict_min_version": "128.0" } },
   "content_scripts": [
-    { "matches": ["*://*/*"], "all_frames": true, "match_about_blank": true, "run_at": "document_start", "js": ["inject.js"] }
+    { "matches": ["*://*/*"], "all_frames": true, "match_about_blank": true, "match_origin_as_fallback": true, "run_at": "document_start", "js": ["siphash.js", "inject.js"] }
   ]
 }
